@@ -84522,12 +84522,7 @@ namespace rddisasm {
 			}
 
 			const bool bTrampolineFlushed = FlushHookInstructionCache(m_pTrampoline, HOOK_RAW_TRAMPOLINE_SIZE);
-#if defined(_WIN32)
-			const bool bTrampolineProtected = TrampolineProtection.Change(PAGE_EXECUTE_READ);
-#elif defined(__linux__)
-			const bool bTrampolineProtected = TrampolineProtection.Change(PROT_READ | PROT_EXEC);
-#endif
-			if (!bTrampolineFlushed || !bTrampolineProtected) {
+			if (!bTrampolineFlushed) {
 				if (!TrampolineProtection.Restore()) {
 					DetoursDebugBreak();
 				}
@@ -89335,12 +89330,16 @@ namespace rddisasm {
 
 			const bool bWrapperFlushed =
 				FlushHookInstructionCache(m_pWrapper, HOOK_RAW_WRAPPER_SIZE);
+			// The wrapper and trampoline may share a page. Complete writes to
+			// both before making either allocation executable and read-only.
 #if defined(_WIN32)
+			const bool bTrampolineProtected = TrampolineProtection.Change(PAGE_EXECUTE_READ);
 			const bool bWrapperProtected = WrapperProtection.Change(PAGE_EXECUTE_READ);
 #elif defined(__linux__)
+			const bool bTrampolineProtected = TrampolineProtection.Change(PROT_READ | PROT_EXEC);
 			const bool bWrapperProtected = WrapperProtection.Change(PROT_READ | PROT_EXEC);
 #endif
-			if (!bWrapperFlushed || !bWrapperProtected) {
+			if (!bWrapperFlushed || !bTrampolineProtected || !bWrapperProtected) {
 				if (!RestoreProtection.Restore()) {
 					DetoursDebugBreak();
 				}
