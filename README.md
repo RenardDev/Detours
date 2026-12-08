@@ -28,6 +28,7 @@
   - [`Detours::Exception`](#detoursexception)
   - [`Detours::rddisasm`](#detoursrddisasm)
   - [`Detours::Hook`](#detourshook)
+    - [Raw-call stack sizing](#raw-call-stack-sizing)
 - [Minimal examples](#minimal-examples)
   - [Inline wrapper hook](#inline-wrapper-hook)
   - [Raw hook callback shape](#raw-hook-callback-shape)
@@ -295,11 +296,29 @@ Hooking primitives:
 - `RawHook` - raw hook with direct access to a saved `RAW_CONTEXT` containing GPR, flags, stack, and optional FPU/SIMD state.
 - `GetCurrentContext(...)` - captures the calling thread into `RAW_CONTEXT`.
 - `RawHook::CallAddress(...)` - invokes an arbitrary address from a `RawHook` callback while preserving the hook's authenticated return-stack state.
+- `RawHook::CallTrampoline(...)` - invokes the original function from a `RawHook` callback through its trampoline.
 - `Detours::Hook::CallAddress(...)` - synchronously invokes an arbitrary address from a standalone `RAW_CONTEXT` and writes the returned state back.
 
 After a `RawHook` callback returns `true`, the wrapper accepts two return-stack shapes relative to a trusted direct-return base. The initial base is the saved entry return address. After `CallTrampoline` or `CallAddress` completes an authenticated mirrored call, its returned stack pointer becomes the new base; this preserves x86 callee cleanup such as `ret N`. Leaving `pCTX->m_Stack` at the trusted base is a zero-frame return and resumes the caller through `RET`. One address pushed immediately before the base is a one-frame redirect: the wrapper resumes that address through `JMP`, and the redirected function later returns to the original caller. Two or more redirect addresses, an arbitrary pointer above or below the trusted base, a misaligned pointer, and a malformed return chain are rejected; the wrapper restores the trusted base and original return address and performs the zero-frame return. Returning `false` continues the original code through the trampoline using the restore path. The wrapper and restore paths use the same monolithic ISA matrix as `CallTrampoline` and `CallAddress`: Native, SSE, AVX/AVX2, and AVX-512 each have independent x87 FPU and no-FPU variants. Every higher ISA variant contains every lower state level: AVX-512 includes AVX/AVX2/YMM, SSE/XMM, and native state; AVX/AVX2/YMM includes SSE/XMM and native state; SSE/XMM includes native state.
 
-`RawHook::CallTrampoline(pCTX)` is the synchronous `void` form: the selected machine-code block restores `RAW_CONTEXT`, performs a real `call` to the trampoline, captures the returned GPR/flags/stack/FPU/SIMD state represented by `RAW_CONTEXT`, and then resumes the callback. `RawHook::CallAddress(pAddress, pCTX)` performs the same operation for an arbitrary function address and publishes only the return stack authenticated by the machine-code post-call gate. Use this member form from a `RawHook` callback. The namespace-level `Detours::Hook::CallAddress(pAddress, pCTX)` is the standalone form; it updates only the public `RAW_CONTEXT` and never probes for hidden hook state beyond that object. The called function runs on a mirrored stack so its stack frame cannot overwrite the live context. Machine-code blocks are embedded as one-line byte arrays in `Detours.cpp`, and every operand is patched directly as `instruction address + operand offset` with `sizeof(...)` and `offsetof(...)` before execution. When preconditions or stack-mirror preparation fail, the `void` API returns without invoking the address or changing `pCTX`.
+The raw-call code restores `RAW_CONTEXT`, calls the target synchronously, and captures the returned registers, flags, stack, and optional FPU/SIMD state. The member forms authenticate the return stack against the live hook context. The namespace-level `Detours::Hook::CallAddress` uses only the public `RAW_CONTEXT` and can run outside a hook callback. `Detours.cpp` embeds the call gates as byte arrays and patches their operands using `sizeof(...)` and `offsetof(...)` before execution.
+
+#### Raw-call stack sizing
+
+| Call | Size arguments | Result |
+|---|---|---|
+| `Detours::Hook::CallAddress(pAddress, pCTX, unWorkingStackSize, unStackCopySize)` | Both sizes are optional. | `bool`: whether the target ran. |
+| `RawHook::CallAddress(pAddress, pCTX, unWorkingStackSize, unStackCopySize)` | Supply `unWorkingStackSize`; `unStackCopySize` is optional. | `bool`: whether the target ran. |
+| `RawHook::CallTrampoline(pCTX, unWorkingStackSize, unStackCopySize)` | Supply `unWorkingStackSize`; `unStackCopySize` is optional. | `bool`: whether the target ran. |
+
+The standalone two-argument call uses the same `bool` API with default sizes. If preparation fails, the status-returning forms return `false` without calling the target. The original member forms `RawHook::CallAddress(pAddress, pCTX)` and `RawHook::CallTrampoline(pCTX)` still return `void` and use the default sizes.
+
+| Parameter | Default | Meaning |
+|---|---:|---|
+| `unWorkingStackSize` | `4096` bytes | Capacity of the separate mirrored stack. The standard build accepts `4096` through `65536` bytes. The allocation is rounded up to whole OS pages and includes guard pages. |
+| `unStackCopySize` | `1024` bytes | Maximum source-stack snapshot size, including the return-address slot and Win64 register-home slots. It must be at most one quarter of `unWorkingStackSize`; the minimum is `4` bytes on x86, `8` on Linux x64, and `40` on Windows x64. |
+
+The snapshot and alignment padding count against the working stack. A larger working stack does not increase the copy limit unless `unStackCopySize` is also set. When supplying stack arguments, the caller owns the writable source range in `pCTX->m_Stack`. The copy is bounded by the available range; external snapshots at or below the default copy limit also stay within the entry page. The post-call gate recovers the owning frame from the mirrored mapping even when it spans multiple pages.
 
 ## Minimal examples
 
@@ -428,6 +447,8 @@ std::uint64_t const unResult = Context.m_unRAX;
 ```
 
 When `Context.m_Stack.GetAddress()` is null, `CallAddress` supplies a temporary ABI-aligned stack and resets `m_Stack` to null after the call. This mode is intended for register-only arguments, which is why the examples above invoke `Target(int)` only on x64. For x86 cdecl and any other stack arguments, allocate a dedicated readable/writable stack mapping, place the return slot and arguments using the target ABI, and assign its entry address with `Context.m_Stack.SetAddress(...)`. The returned stack pointer and stack-side changes are then written back into that mapping.
+
+For a target that needs a larger working stack, use `Detours::Hook::CallAddress(pAddress, &Context, 64 * 1024)` with the prepared context. Check the returned `bool` before reading the target's result.
 
 ## Notes and limitations
 
