@@ -763,8 +763,18 @@
 
 #ifndef HOOK_RAW_CALL_MAXIMUM_STACK_SIZE
 // Maximum working stack size used by CallAddress and CallTrampoline.
-#define HOOK_RAW_CALL_MAXIMUM_STACK_SIZE 0x1000
+#define HOOK_RAW_CALL_MAXIMUM_STACK_SIZE 0x10000
 #endif // !HOOK_RAW_CALL_MAXIMUM_STACK_SIZE
+
+// Preserve the 4 KiB default. The caller snapshot may use at most a quarter of the selected stack.
+#define HOOK_RAW_CALL_DEFAULT_STACK_SIZE (((HOOK_RAW_CALL_MAXIMUM_STACK_SIZE) < 0x1000) ? (HOOK_RAW_CALL_MAXIMUM_STACK_SIZE) : 0x1000)
+#define HOOK_RAW_CALL_DEFAULT_STACK_COPY_SIZE ((HOOK_RAW_CALL_DEFAULT_STACK_SIZE) / 4)
+#define HOOK_RAW_CALL_MAXIMUM_STACK_COPY_SIZE ((HOOK_RAW_CALL_MAXIMUM_STACK_SIZE) / 4)
+#if defined(_WIN32) && defined(DETOURS_ARCH_X64)
+#define HOOK_RAW_CALL_MINIMUM_STACK_COPY_SIZE (5 * sizeof(void*)) // Return address and four register-home slots.
+#else
+#define HOOK_RAW_CALL_MINIMUM_STACK_COPY_SIZE (sizeof(void*))
+#endif
 
 #ifndef HOOK_RAW_CALL_STACK_HEADER_SIZE
 // Reserved space for the internal mirrored-stack header.
@@ -8170,6 +8180,9 @@ namespace rddisasm {
 			void* GetTrampoline() const noexcept;
 			void CallAddress(void* const pAddress, PRAW_CONTEXT const pCTX) const;
 			void CallTrampoline(PRAW_CONTEXT const pCTX) const;
+			// Per-call stack capacity and snapshot limit in bytes. Returns whether the target ran.
+			bool CallAddress(void* pAddress, PRAW_CONTEXT pCTX, std::size_t unWorkingStackSize, std::size_t unStackCopySize = HOOK_RAW_CALL_DEFAULT_STACK_COPY_SIZE) const;
+			bool CallTrampoline(PRAW_CONTEXT pCTX, std::size_t unWorkingStackSize, std::size_t unStackCopySize = HOOK_RAW_CALL_DEFAULT_STACK_COPY_SIZE) const;
 			unsigned char GetFirstInstructionSize() const noexcept;
 
 		private:
@@ -8206,7 +8219,10 @@ namespace rddisasm {
 		// RawHook callback. If m_Stack is null, a temporary ABI-aligned stack is used;
 		// provide a writable m_Stack mapping when passing arguments on the stack.
 		// pCTX must not be a native-only context.
-		void CallAddress(void* pAddress, PRAW_CONTEXT pCTX);
+		// Selects a mirrored stack capacity and snapshot limit in bytes. The
+		// caller owns the writable range supplied in m_Stack for stack arguments.
+		// Returns false if preparation fails before the target runs.
+		bool CallAddress(void* pAddress, PRAW_CONTEXT pCTX, std::size_t unWorkingStackSize = HOOK_RAW_CALL_DEFAULT_STACK_SIZE, std::size_t unStackCopySize = HOOK_RAW_CALL_DEFAULT_STACK_COPY_SIZE);
 	} // namespace Hook
 } // namespace Detours
 

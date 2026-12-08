@@ -76181,6 +76181,8 @@ namespace rddisasm {
 			std::size_t m_unProtectedStackOffset;
 			std::size_t m_unProtectedStackSize;
 			unsigned char m_arrProtectedStack[HOOK_RAW_CALL_PROTECTED_STACK_CAPACITY];
+			std::size_t m_unWorkingStackSize;
+			std::size_t m_unRequestedStackCopySize;
 		} RAW_CALL_FRAME, *PRAW_CALL_FRAME;
 
 		// Raw-call code validates this compiler-owned stack header through its self pointer, so declaration order is ABI-significant.
@@ -80239,9 +80241,8 @@ namespace rddisasm {
 			return true;
 		}
 
-		static bool CommitRawHookReturnStackState(RAW_HOOK_RETURN_STACK_STATE const& ReturnStackState, void* const pVerifiedStackAddress) {
+		static bool CommitRawHookReturnStackState(RAW_HOOK_RETURN_STACK_STATE const& ReturnStackState, void* const pVerifiedStackAddress, const std::size_t unMaximumStackPointerDistance) {
 			constexpr std::size_t kRawHookReturnStackPointerCount = 2;
-			constexpr std::size_t kRawHookMaximumStackPointerDistance = HOOK_RAW_CALL_MAXIMUM_STACK_SIZE / 4;
 
 			if (!ReturnStackState.m_pStorage || !ReturnStackState.m_pStackAddress || !pVerifiedStackAddress) {
 				return false;
@@ -80251,7 +80252,7 @@ namespace rddisasm {
 			const std::uintptr_t unVerifiedStackAddress = reinterpret_cast<std::uintptr_t>(pVerifiedStackAddress);
 			if ((unVerifiedStackAddress & (sizeof(void*) - 1)) ||
 				(unVerifiedStackAddress < unStackAddress) ||
-				((unVerifiedStackAddress - unStackAddress) > kRawHookMaximumStackPointerDistance) ||
+				((unVerifiedStackAddress - unStackAddress) > unMaximumStackPointerDistance) ||
 				!IsRawCallWritableRange(ReturnStackState.m_pStorage, sizeof(void*) * kRawHookReturnStackPointerCount) ||
 				!IsRawCallWritableRange(pVerifiedStackAddress, sizeof(void*))) {
 				return false;
@@ -80519,6 +80520,31 @@ namespace rddisasm {
 			pFrame->m_unProtectedStackSize = 0;
 		}
 
+		static bool GetRawCallStackMappingSizes(const std::size_t unPageSize, const std::size_t unWorkingStackSize, std::size_t& unStackRegionSizeOut, std::size_t& unAllocationSizeOut) noexcept {
+			constexpr std::size_t kMaximumSize = std::numeric_limits<std::size_t>::max();
+			constexpr std::size_t kOverheadPageCount = 3; // A header page and two guard pages.
+
+			if (!unPageSize || (unPageSize > (kMaximumSize / kOverheadPageCount)) ||
+				(unWorkingStackSize < HOOK_RAW_CALL_DEFAULT_STACK_SIZE) ||
+				(unWorkingStackSize > HOOK_RAW_CALL_MAXIMUM_STACK_SIZE)) {
+				return false;
+			}
+
+			const std::size_t unRemainder = unWorkingStackSize % unPageSize;
+			const std::size_t unPadding = unRemainder ? (unPageSize - unRemainder) : 0;
+			const std::size_t unOverheadSize = unPageSize * kOverheadPageCount;
+			const std::size_t unMaximumRoundedStackSize = kMaximumSize - unOverheadSize;
+			if ((unWorkingStackSize > unMaximumRoundedStackSize) || (unPadding > (unMaximumRoundedStackSize - unWorkingStackSize))) {
+				return false;
+			}
+
+			const std::size_t unRoundedStackSize = unWorkingStackSize + unPadding;
+			unStackRegionSizeOut = unPageSize + unRoundedStackSize;
+			unAllocationSizeOut = unOverheadSize + unRoundedStackSize;
+
+			return true;
+		}
+
 #if defined(_WIN32) && defined(DETOURS_ARCH_X64)
 #define DETOURS_RAW_CALL_CONVENTION __fastcall
 #elif defined(_WIN32) && defined(DETOURS_ARCH_X86)
@@ -80528,7 +80554,7 @@ namespace rddisasm {
 #endif
 
 		static bool DETOURS_RAW_CALL_CONVENTION PrepareRawCall(PRAW_CALL_FRAME const pFrame, void* const pHostStackAddress) {
-			constexpr std::size_t kRawHookMaximumStackCopySize = HOOK_RAW_CALL_MAXIMUM_STACK_SIZE / 4;
+			constexpr std::size_t kRawCallStackAlignment = 16;
 			static_assert(sizeof(std::uintptr_t) == sizeof(std::size_t), "raw-call address and size widths must match");
 
 			if (!pFrame ||
@@ -80548,7 +80574,9 @@ namespace rddisasm {
 			}
 
 			const std::size_t unPageSize = GetRawCallPageSize();
-			if (!unPageSize) {
+			std::size_t unStackRegionSize = 0;
+			std::size_t unStackAllocationSize = 0;
+			if (!GetRawCallStackMappingSizes(unPageSize, pFrame->m_unWorkingStackSize, unStackRegionSize, unStackAllocationSize)) {
 				return false;
 			}
 
@@ -80561,7 +80589,9 @@ namespace rddisasm {
 				return false;
 			}
 
-			if (Source == CALL_STACK_SOURCE::EXTERNAL) {
+			// Keep the one-page bound for the default external snapshot. An
+			// explicitly larger snapshot can span the caller's writable mapping.
+			if ((Source == CALL_STACK_SOURCE::EXTERNAL) && (pFrame->m_unRequestedStackCopySize <= HOOK_RAW_CALL_DEFAULT_STACK_COPY_SIZE)) {
 				const std::uintptr_t unPageAddress = AlignDown<std::uintptr_t>(unOriginalStackAddress, static_cast<std::uintptr_t>(unPageSize));
 				if (unPageAddress > (std::numeric_limits<std::uintptr_t>::max() - unPageSize)) {
 					return false;
@@ -80573,21 +80603,13 @@ namespace rddisasm {
 				}
 			}
 
-			if (HOOK_RAW_CALL_MAXIMUM_STACK_SIZE > unPageSize) {
-				return false;
-			}
-
-			std::size_t unStackCopySize = static_cast<std::size_t>(unStackHighAddress - unOriginalStackAddress);
-			const std::size_t unMaximumStackCopySize = kRawHookMaximumStackCopySize;
-			if (unStackCopySize > unMaximumStackCopySize) {
-				unStackCopySize = unMaximumStackCopySize;
-			}
+			std::size_t unStackCopySize = std::min(pFrame->m_unRequestedStackCopySize, static_cast<std::size_t>(unStackHighAddress - unOriginalStackAddress));
 
 			if (pFrame->m_unStackCopyLimit && (unStackCopySize > pFrame->m_unStackCopyLimit)) {
 				unStackCopySize = pFrame->m_unStackCopyLimit;
 			}
 
-			if (unStackCopySize < sizeof(void*)) {
+			if (unStackCopySize < HOOK_RAW_CALL_MINIMUM_STACK_COPY_SIZE) {
 				return false;
 			}
 
@@ -80607,17 +80629,6 @@ namespace rddisasm {
 				std::memcpy(pFrame->m_arrProtectedStack, reinterpret_cast<unsigned char*>(pFrame->m_pOriginalStackAddress) + pFrame->m_unProtectedStackOffset, pFrame->m_unProtectedStackSize);
 			}
 
-			const std::size_t unTargetStackRegionSize = unPageSize;
-			if (unPageSize > (std::numeric_limits<std::size_t>::max() - unTargetStackRegionSize)) {
-				return false;
-			}
-
-			const std::size_t unStackRegionSize = unPageSize + unTargetStackRegionSize;
-			if (unStackRegionSize > (std::numeric_limits<std::size_t>::max() - (unPageSize * 2))) {
-				return false;
-			}
-
-			const std::size_t unStackAllocationSize = unStackRegionSize + (unPageSize * 2);
 			void* pStackAllocation = nullptr;
 			void* pStackRegionAddress = nullptr;
 #if defined(_WIN32)
@@ -80648,8 +80659,14 @@ namespace rddisasm {
 			}
 
 			void* pTargetStackLowAddress = reinterpret_cast<unsigned char*>(pStackRegionAddress) + unPageSize;
-			void* pTargetStackHighAddress = reinterpret_cast<unsigned char*>(pTargetStackLowAddress) + HOOK_RAW_CALL_MAXIMUM_STACK_SIZE;
-			void* pTargetStackAddress = reinterpret_cast<unsigned char*>(pTargetStackHighAddress) - unStackCopySize;
+			void* pTargetStackHighAddress = reinterpret_cast<unsigned char*>(pTargetStackLowAddress) + pFrame->m_unWorkingStackSize;
+			unsigned char* const pUnalignedTargetStackAddress = static_cast<unsigned char*>(pTargetStackHighAddress) - unStackCopySize;
+			const std::size_t unSourceAlignmentOffset = unOriginalStackAddress % kRawCallStackAlignment;
+			const std::size_t unTargetAlignmentOffset = reinterpret_cast<std::uintptr_t>(pUnalignedTargetStackAddress) % kRawCallStackAlignment;
+			// Preserve the callee's entry alignment when the copied range is
+			// shorter than the snapshot limit or did not end at a page boundary.
+			const std::size_t unAlignmentPadding = (unTargetAlignmentOffset + kRawCallStackAlignment - unSourceAlignmentOffset) % kRawCallStackAlignment;
+			void* const pTargetStackAddress = pUnalignedTargetStackAddress - unAlignmentPadding;
 
 			pFrame->m_pHostStackAddress = pHostStackAddress;
 			pFrame->m_pTargetStackAddress = pTargetStackAddress;
@@ -80674,25 +80691,31 @@ namespace rddisasm {
 		}
 
 		static PRAW_CALL_FRAME DETOURS_RAW_CALL_CONVENTION GetRawCallFrameFromStack() {
-			constexpr std::size_t kRawCallStackGuardPageCount = 2;
-
 			static_assert(sizeof(std::uintptr_t) == sizeof(std::size_t), "raw-call address and size widths must match");
 
 			volatile unsigned char unStackMarker = 0;
 			const std::size_t unPageSize = GetRawCallPageSize();
-			const std::uintptr_t unStackAddress = reinterpret_cast<std::uintptr_t>(const_cast<unsigned char*>(&unStackMarker));
-			if (!unPageSize || (HOOK_RAW_CALL_MAXIMUM_STACK_SIZE > unPageSize)) {
+			void* const pStackAddress = const_cast<unsigned char*>(&unStackMarker);
+			const std::uintptr_t unStackAddress = reinterpret_cast<std::uintptr_t>(pStackAddress);
+			if (!unPageSize || (unPageSize > (unStackAddress / 2))) {
 				return nullptr;
 			}
 
-			const std::uintptr_t unTargetStackLowAddress = AlignDown<std::uintptr_t>(unStackAddress, static_cast<std::uintptr_t>(unPageSize));
-			if (unTargetStackLowAddress < (static_cast<std::uintptr_t>(unPageSize) * kRawCallStackGuardPageCount)) {
+			// A return on the first working page has the header on the previous
+			// page. Keep that path cheap for small stacks. On a later page the
+			// preceding page is still writable, but only the mapping has the header.
+			const std::uintptr_t unStackPage = AlignDown<std::uintptr_t>(unStackAddress, static_cast<std::uintptr_t>(unPageSize));
+			PRAW_CALL_STACK_HEADER pHeader = reinterpret_cast<PRAW_CALL_STACK_HEADER>(unStackPage - unPageSize);
+			if (((pHeader->m_pSelf != pHeader) ||
+				(pHeader->m_pStackAllocation != reinterpret_cast<void*>(unStackPage - (unPageSize * 2))) ||
+				(pHeader->m_pTargetStackLowAddress != reinterpret_cast<void*>(unStackPage))) &&
+				!GetRawCallStackHeader(pStackAddress, pHeader)) {
 				return nullptr;
 			}
 
-			const std::uintptr_t unHeaderAddress = unTargetStackLowAddress - static_cast<std::uintptr_t>(unPageSize);
-			const std::uintptr_t unStackAllocationAddress = unHeaderAddress - static_cast<std::uintptr_t>(unPageSize);
-			PRAW_CALL_STACK_HEADER const pHeader = reinterpret_cast<PRAW_CALL_STACK_HEADER>(unHeaderAddress);
+			const std::uintptr_t unHeaderAddress = reinterpret_cast<std::uintptr_t>(pHeader);
+			const std::uintptr_t unStackAllocationAddress = unHeaderAddress - unPageSize;
+			const std::uintptr_t unTargetStackLowAddress = unHeaderAddress + unPageSize;
 			if ((pHeader->m_pSelf != pHeader) ||
 				(pHeader->m_pStackAllocation != reinterpret_cast<void*>(unStackAllocationAddress)) ||
 				!pHeader->m_pFrame ||
@@ -80702,16 +80725,20 @@ namespace rddisasm {
 
 			const std::uintptr_t unTargetStackHighAddress = reinterpret_cast<std::uintptr_t>(pHeader->m_pTargetStackHighAddress);
 			if ((unTargetStackHighAddress < unTargetStackLowAddress) ||
-				((unTargetStackHighAddress - unTargetStackLowAddress) != HOOK_RAW_CALL_MAXIMUM_STACK_SIZE) ||
 				(unStackAddress <= unTargetStackLowAddress) ||
 				(unStackAddress >= unTargetStackHighAddress)) {
 				return nullptr;
 			}
 
 			PRAW_CALL_FRAME const pFrame = pHeader->m_pFrame;
-			if ((pFrame->m_pStackAllocation != reinterpret_cast<void*>(unStackAllocationAddress)) ||
-				(pFrame->m_pStackRegionAddress != reinterpret_cast<void*>(unHeaderAddress)) ||
-				(pFrame->m_unStackRegionSize != (unPageSize * kRawCallStackGuardPageCount)) ||
+			std::size_t unStackRegionSize = 0;
+			std::size_t unStackAllocationSize = 0;
+			if (!GetRawCallStackMappingSizes(unPageSize, pFrame->m_unWorkingStackSize, unStackRegionSize, unStackAllocationSize) ||
+				((unTargetStackHighAddress - unTargetStackLowAddress) != pFrame->m_unWorkingStackSize) ||
+				(pFrame->m_pStackAllocation != reinterpret_cast<void*>(unStackAllocationAddress)) ||
+				(pFrame->m_pStackRegionAddress != pHeader) ||
+				(pFrame->m_unStackRegionSize != unStackRegionSize) ||
+				(pFrame->m_unStackAllocationSize != unStackAllocationSize) ||
 				(pFrame->m_pTargetStackLowAddress != pHeader->m_pTargetStackLowAddress) ||
 				(pFrame->m_pTargetStackHighAddress != pHeader->m_pTargetStackHighAddress)) {
 				return nullptr;
@@ -80766,17 +80793,24 @@ namespace rddisasm {
 			return pReturnStackAddress;
 		}
 
+		struct RawCallResult {
+			bool m_bCompleted;
+			void* m_pVerifiedStackAddress;
+		};
+
 #if defined(__linux__) && (defined(DETOURS_ARCH_X64) || defined(DETOURS_ARCH_X86))
 		__attribute__((force_align_arg_pointer))
 #endif
-		static void* InvokeRawCall(void* const pCode, void* const pAddress, PRAW_CONTEXT const pContext, const std::size_t unContextCopySize, const std::size_t unStackCopyLimit) {
+		static RawCallResult InvokeRawCall(void* const pCode, void* const pAddress, PRAW_CONTEXT const pContext, const std::size_t unContextCopySize, const std::size_t unStackCopyLimit, const std::size_t unWorkingStackSize, const std::size_t unRequestedStackCopySize) {
 			if (!pCode ||
 				!pAddress ||
 				!pContext ||
 				!pContext->m_Stack.GetAddress() ||
 				!unContextCopySize ||
-				(unContextCopySize > sizeof(RAW_CONTEXT))) {
-				return nullptr;
+				(unContextCopySize > sizeof(RAW_CONTEXT)) ||
+				(unRequestedStackCopySize < HOOK_RAW_CALL_MINIMUM_STACK_COPY_SIZE) ||
+				(unRequestedStackCopySize > (unWorkingStackSize / 4))) {
+				return {};
 			}
 
 			// This frame belongs exclusively to one synchronous invocation. Keep it
@@ -80788,7 +80822,7 @@ namespace rddisasm {
 			try {
 				pFrame = new RAW_CALL_FRAME {};
 			} catch (...) {
-				return nullptr;
+				return {};
 			}
 
 			pFrame->m_pContext = pContext;
@@ -80796,35 +80830,37 @@ namespace rddisasm {
 			pFrame->m_pAddress = pAddress;
 			pFrame->m_unContextCopySize = unContextCopySize;
 			pFrame->m_unStackCopyLimit = unStackCopyLimit;
+			pFrame->m_unWorkingStackSize = unWorkingStackSize;
+			pFrame->m_unRequestedStackCopySize = unRequestedStackCopySize;
 
 			using fnRawCall = void(DETOURS_RAW_CALL_CONVENTION*)(PRAW_CALL_FRAME pFrame);
 
 #undef DETOURS_RAW_CALL_CONVENTION
 
 			reinterpret_cast<fnRawCall>(pCode)(pFrame);
-			void* const pReturnStackAddress = GetVerifiedRawCallReturnStack(pFrame);
+			// The generated call gate returns without allocating a mirror on preparation failure.
+			RawCallResult const Result { pFrame->m_pStackAllocation != nullptr, GetVerifiedRawCallReturnStack(pFrame) };
 			ReleaseRawCallStack(pFrame);
 			delete pFrame;
 
-			return pReturnStackAddress;
+			return Result;
 		}
 
-		static void InvokeRawHookCall(void* const pCode, void* const pAddress, PRAW_CONTEXT const pContext, const std::size_t unContextCopySize) {
+		static bool InvokeRawHookCall(void* const pCode, void* const pAddress, PRAW_CONTEXT const pContext, const std::size_t unContextCopySize, const std::size_t unWorkingStackSize, const std::size_t unStackCopySize) {
 #if defined(DETOURS_ARCH_X86)
 			RAW_HOOK_RETURN_STACK_STATE ReturnStackState {};
 			if (!GetRawHookReturnStackState(pContext, ReturnStackState)) {
-				return;
+				return false;
 			}
 #endif
 
+			RawCallResult const Result = InvokeRawCall(pCode, pAddress, pContext, unContextCopySize, 0, unWorkingStackSize, unStackCopySize);
 #if defined(DETOURS_ARCH_X86)
-			void* const pVerifiedStackAddress = InvokeRawCall(pCode, pAddress, pContext, unContextCopySize, 0);
-			if (pVerifiedStackAddress && !CommitRawHookReturnStackState(ReturnStackState, pVerifiedStackAddress)) {
+			if (Result.m_pVerifiedStackAddress && !CommitRawHookReturnStackState(ReturnStackState, Result.m_pVerifiedStackAddress, unStackCopySize)) {
 				DetoursDebugBreak();
 			}
-#else
-			InvokeRawCall(pCode, pAddress, pContext, unContextCopySize, 0);
 #endif
+			return Result.m_bCompleted;
 		}
 
 		// ----------------------------------------------------------------
@@ -89819,7 +89855,7 @@ namespace rddisasm {
 #if defined(__linux__) && (defined(DETOURS_ARCH_X64) || defined(DETOURS_ARCH_X86))
 		__attribute__((force_align_arg_pointer))
 #endif
-		void RawHook::CallAddress(void* const pAddress, PRAW_CONTEXT const pCTX) const {
+		bool RawHook::CallAddress(void* const pAddress, PRAW_CONTEXT const pCTX, const std::size_t unWorkingStackSize, const std::size_t unStackCopySize) const {
 			if (!m_bInitialized ||
 				!m_pAddress ||
 				!m_pWrapper ||
@@ -89833,10 +89869,24 @@ namespace rddisasm {
 				!pAddress ||
 				!pCTX ||
 				!pCTX->m_Stack.GetAddress()) {
-				return;
+				return false;
 			}
 
-			InvokeRawHookCall(m_pCallTrampoline, pAddress, pCTX, m_unContextCopySize);
+			return InvokeRawHookCall(m_pCallTrampoline, pAddress, pCTX, m_unContextCopySize, unWorkingStackSize, unStackCopySize);
+		}
+
+#if defined(__linux__) && (defined(DETOURS_ARCH_X64) || defined(DETOURS_ARCH_X86))
+		__attribute__((force_align_arg_pointer))
+#endif
+		void RawHook::CallAddress(void* const pAddress, PRAW_CONTEXT const pCTX) const {
+			CallAddress(pAddress, pCTX, HOOK_RAW_CALL_DEFAULT_STACK_SIZE, HOOK_RAW_CALL_DEFAULT_STACK_COPY_SIZE);
+		}
+
+#if defined(__linux__) && (defined(DETOURS_ARCH_X64) || defined(DETOURS_ARCH_X86))
+		__attribute__((force_align_arg_pointer))
+#endif
+		bool RawHook::CallTrampoline(PRAW_CONTEXT const pCTX, const std::size_t unWorkingStackSize, const std::size_t unStackCopySize) const {
+			return CallAddress(m_pTrampoline, pCTX, unWorkingStackSize, unStackCopySize);
 		}
 
 #if defined(__linux__) && (defined(DETOURS_ARCH_X64) || defined(DETOURS_ARCH_X86))
@@ -95221,14 +95271,14 @@ namespace rddisasm {
 #if defined(__linux__) && (defined(DETOURS_ARCH_X64) || defined(DETOURS_ARCH_X86))
 		__attribute__((force_align_arg_pointer))
 #endif
-		void CallAddress(void* const pAddress, PRAW_CONTEXT const pCTX) {
+		bool CallAddress(void* const pAddress, PRAW_CONTEXT const pCTX, const std::size_t unWorkingStackSize, const std::size_t unStackCopySize) {
 			constexpr std::size_t kTemporaryStackSize = 0x200;
 			constexpr std::size_t kTemporaryStackAlignment = 64;
 			constexpr std::size_t kTemporaryStackBaseOffset = 0x80;
 			constexpr std::size_t kStackAlignment = 16;
 
 			if (!pAddress || !pCTX) {
-				return;
+				return false;
 			}
 
 			alignas(kTemporaryStackAlignment) unsigned char unTemporaryStack[kTemporaryStackSize] {};
@@ -95240,23 +95290,28 @@ namespace rddisasm {
 			}
 
 			void* const pCode = GetCallAddressCode();
+			bool bCompleted = false;
 			if (pCode) {
 				const std::size_t unStackCopyLimit =
 					bUseTemporaryStack ?
 						reinterpret_cast<std::uintptr_t>(unTemporaryStack + sizeof(unTemporaryStack)) -
 						reinterpret_cast<std::uintptr_t>(pCTX->m_Stack.GetAddress()) :
 						0;
-				InvokeRawCall(
+				bCompleted = InvokeRawCall(
 					pCode,
 					pAddress,
 					pCTX,
 					sizeof(RAW_CONTEXT),
-					unStackCopyLimit);
+					unStackCopyLimit,
+					unWorkingStackSize,
+					unStackCopySize).m_bCompleted;
 			}
 
 			if (bUseTemporaryStack) {
 				pCTX->m_Stack.SetAddress(nullptr);
 			}
+
+			return bCompleted;
 		}
 	} // namespace Hook
 } // namespace Detours
